@@ -241,6 +241,19 @@ fn main() {
     }
     // Fixed once so Discord's elapsed timer survives reconnects.
     let start_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    // --hidden: a windowless helper (the app's Jellyfin tracker). It exits once its status file is gone or the app
+    // stopped refreshing it (closed or crashed); closing the pipe then clears the status.
+    if std::env::args().any(|a| a == "--hidden") {
+        std::thread::spawn(move || rpc_loop(rpc, start_ms));
+        let path = presence_path();
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let age = path.as_deref().and_then(|p| fs::metadata(p).ok()?.modified().ok()?.elapsed().ok());
+            if !age.is_some_and(|a| a < Duration::from_secs(30)) {
+                return;
+            }
+        }
+    }
     std::thread::spawn(move || rpc_loop(rpc, start_ms));
     HEAD.get_or_init(|| head);
     DEADLINE.get_or_init(|| at);

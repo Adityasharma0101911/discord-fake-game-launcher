@@ -1160,14 +1160,40 @@ async function openSettings() {
   form.elements.winRate.value = load('winRate', '60');
   form.elements.autoSpeed.value = load('autoSpeed', '1');
   $('updateStatus').textContent = `You have version ${settings.version}.`;
+  const jf = settings.jellyfin;
+  form.elements.jfEnabled.checked = jf.enabled;
+  form.elements.jfUrl.value = jf.url;
+  form.elements.jfUser.value = jf.user;
+  form.elements.jfKey.value = '';
+  // The saved key never comes back to the window; leaving the box empty keeps it.
+  form.elements.jfKey.placeholder = jf.hasKey ? 'Saved (leave empty to keep it)' : 'Dashboard → API Keys → +';
   if ((await dialogResult($('settingsDialog'))) !== 'confirm') return;
   save('winRate', form.elements.winRate.value);
   save('autoSpeed', form.elements.autoSpeed.value);
   try {
-    await invoke('set_settings', { showAll: form.elements.showAll.checked, startWithWindows: form.elements.startWithWindows.checked });
-    log('Saved the settings.', 'ok');
+    await invoke('set_settings', {
+      showAll: form.elements.showAll.checked,
+      startWithWindows: form.elements.startWithWindows.checked,
+      jellyfin: jellyfinFields()
+    });
+    log(form.elements.jfEnabled.checked ? 'Saved the settings. The Jellyfin tracker is on.' : 'Saved the settings.', 'ok');
   } catch (e) {
     log(`Couldn’t save the settings: ${e}`, 'error');
+  }
+}
+
+function jellyfinFields() {
+  const f = $('settingsForm').elements;
+  return { enabled: f.jfEnabled.checked, url: f.jfUrl.value, apiKey: f.jfKey.value, user: f.jfUser.value };
+}
+
+async function testJellyfin() {
+  const { url, apiKey, user } = jellyfinFields();
+  $('jfStatus').textContent = 'Asking the server…';
+  try {
+    $('jfStatus').textContent = await invoke('jellyfin_test', { url, apiKey, user });
+  } catch (e) {
+    $('jfStatus').textContent = String(e);
   }
 }
 
@@ -1275,6 +1301,7 @@ $('importBtn').onclick = importFromPc;
 $('settingsBtn').onclick = openSettings;
 $('exportBtn').onclick = exportLibrary;
 $('checkUpdateBtn').onclick = checkUpdate;
+$('jfTestBtn').onclick = testJellyfin;
 $('importFileBtn').onclick = () => $('importFile').click();
 $('importFile').onchange = (e) => {
   if (e.target.files[0]) importLibrary(e.target.files[0]);

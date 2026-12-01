@@ -268,6 +268,17 @@
         <button type="button" id="importFileBtn" class="btn">Import a file…</button>
         <input type="file" id="importFile" accept=".json,application/json" hidden>
       </div>
+      <h3>Jellyfin tracker</h3>
+      <label class="check"><input type="checkbox" name="jfEnabled"> Show what I’m watching or listening to on Jellyfin. It asks your server, so the website, desktop apps (Jellyfin Media Player, FluentFin…), phones and TVs all count. The app stays in the tray while this is on.</label>
+      <div class="settings-row">
+        <label>Server address <input name="jfUrl" class="input" type="url" pattern="https?://.+" maxlength="300" placeholder="http://192.168.1.10:8096"></label>
+        <label>API key <input name="jfKey" class="input" type="password" autocomplete="off" maxlength="128" pattern="[A-Za-z0-9]+" placeholder="Dashboard → API Keys → +"></label>
+        <label>Your Jellyfin username (optional) <input name="jfUser" class="input" maxlength="128" autocomplete="off"></label>
+      </div>
+      <div class="settings-row">
+        <button type="button" id="jfTestBtn" class="btn">Test</button>
+        <span id="jfStatus" class="subtle small-text" aria-live="polite">Posters show only when the server is reachable from the internet; otherwise the Jellyfin logo is used.</span>
+      </div>
       <h3>Updates</h3>
       <div class="settings-row">
         <button type="button" id="checkUpdateBtn" class="btn">Check for updates</button>

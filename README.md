@@ -35,6 +35,10 @@ shows the game in your status, which also counts toward Discord Quests.
   Figma, YouTube, Netflix, Twitch, Zoom…) with ready-made statuses like “Editing main.rs · Workspace: my-project”.
   Pick status images from a grid of each app’s own images, add up to two link buttons (“View Repository”), and
   set an optional app name to make any app pose as your own.
+- **Jellyfin tracker:** shows what you watch or listen to on your Jellyfin server (“Watching Breaking Bad ·
+  S5E14 • Ozymandias”) with a progress bar, pause state and an IMDb button. It asks the server, so every client
+  counts: the website, Jellyfin Media Player, FluentFin, phones and TVs. Turn it on in Settings with your server
+  address and an API key (Dashboard → API Keys).
 - **Settings (⚙):** show every running game at once (each is also sent as Rich Presence), start with Windows in
   the tray, auto-play win rate and speed, export and import of your library, a “Check for updates” button, and tips for play time and badges.
 - The tray menu launches your groups and restarts a game’s last auto-play session.

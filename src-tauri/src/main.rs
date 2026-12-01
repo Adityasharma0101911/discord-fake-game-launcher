@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -100,6 +100,11 @@ const MOBILE: &[&str] = &[
     "Raid: Shadow Legends",
     "Piano Tiles 2",
 ];
+// Jellyfin's Rich Presence app (the one PreMiD uses); the tracker uses its logo, play and pause images.
+const JELLYFIN_APP_ID: &str = "669359568391766018";
+const TRACKER_EXE: &str = "endo-jellyfin-tracker.exe";
+/// True while the Jellyfin tracker runs; it also keeps the app in the tray.
+static TRACKER_ON: AtomicBool = AtomicBool::new(false);
 // A plain Rich Presence app with no name of its own on profiles, for games missing from Discord's list.
 const GENERIC_APP_ID: &str = "1054951789318909972";
 
@@ -353,6 +358,21 @@ struct Presence {
 struct Settings {
     /// Also send Rich Presence for games Discord detects by exe, so several running games can show at once.
     show_all: bool,
+    jellyfin: Jellyfin,
+}
+
+/// The Jellyfin tracker asks the server what is playing, so every client counts: the website, desktop apps like
+/// Jellyfin Media Player or FluentFin, phones and TVs.
+#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(rename_all = "camelCase", default)]
+struct Jellyfin {
+    enabled: bool,
+    /// Server address, e.g. http://192.168.1.10:8096.
+    url: String,
+    /// From Jellyfin's Dashboard → API Keys. Kept in settings.json and never sent back to the window.
+    api_key: String,
+    /// Only this user's playback; empty for anyone's.
+    user: String,
 }
 
 /// One status in an auto-play session, shown for `seconds`. `keep_timer` continues the previous step's timer.
@@ -746,6 +766,11 @@ fn name_and_art(activity: &mut Value, game: &MyGame) {
 }
 
 fn discord_is_running() -> bool {
+    any_process_running(&DISCORD_PROCESSES)
+}
+
+/// Whether a process with one of these lowercase exe names runs.
+fn any_process_running(names: &[&str]) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -761,7 +786,7 @@ fn discord_is_running() -> bool {
         let mut more = Process32FirstW(snapshot, &mut entry) != 0;
         while more && !found {
             let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-            found = DISCORD_PROCESSES.contains(&String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase().as_str());
+            found = names.contains(&String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase().as_str());
             more = Process32NextW(snapshot, &mut entry) != 0;
         }
         CloseHandle(snapshot);
@@ -781,7 +806,8 @@ fn games_changed(app: &AppHandle) {
         };
         let _ = tray.set_tooltip(Some(tip));
     }
-    if count == 0 && app.webview_windows().is_empty() && !app.state::<AppState>().stay.load(Ordering::Relaxed) {
+    let stay = app.state::<AppState>().stay.load(Ordering::Relaxed) || TRACKER_ON.load(Ordering::Relaxed);
+    if count == 0 && app.webview_windows().is_empty() && !stay {
         app.exit(0);
     }
 }
@@ -1558,16 +1584,258 @@ fn launch(app: &AppHandle, key: &str, minutes: Option<f64>) -> Value {
 #[tauri::command]
 fn get_settings(app: AppHandle) -> Value {
     let settings: Settings = read_json(&app, "settings.json").unwrap_or_default();
-    json!({ "showAll": settings.show_all, "startWithWindows": starts_with_windows(), "version": app.package_info().version.to_string() })
+    let j = &settings.jellyfin;
+    json!({
+        "showAll": settings.show_all,
+        "startWithWindows": starts_with_windows(),
+        "version": app.package_info().version.to_string(),
+        "jellyfin": { "enabled": j.enabled, "url": j.url, "user": j.user, "hasKey": !j.api_key.is_empty() },
+    })
 }
 
+/// `jellyfin` with an empty key keeps the saved key.
 #[tauri::command]
-fn set_settings(app: AppHandle, show_all: bool, start_with_windows: bool) -> Result<(), String> {
-    write_json(&app, "settings.json", &Settings { show_all })?;
+fn set_settings(app: AppHandle, show_all: bool, start_with_windows: bool, jellyfin: Option<Jellyfin>) -> Result<(), String> {
+    let mut settings: Settings = read_json(&app, "settings.json").unwrap_or_default();
+    settings.show_all = show_all;
+    if let Some(mut j) = jellyfin {
+        if j.api_key.trim().is_empty() {
+            j.api_key = settings.jellyfin.api_key.clone();
+        }
+        settings.jellyfin = check_jellyfin(j)?;
+    }
+    write_json(&app, "settings.json", &settings)?;
+    if settings.jellyfin.enabled {
+        start_tracker(&app);
+    }
     if start_with_windows != starts_with_windows() {
         set_start_with_windows(start_with_windows)?;
     }
     Ok(())
+}
+
+/// Trims the Jellyfin settings and checks what the tracker needs when it is on.
+fn check_jellyfin(mut j: Jellyfin) -> Result<Jellyfin, String> {
+    j.url = j.url.trim().trim_end_matches('/').to_string();
+    j.api_key = j.api_key.trim().to_string();
+    j.user = j.user.trim().chars().take(128).collect();
+    let url_ok = reqwest::Url::parse(&j.url).is_ok_and(|u| ["http", "https"].contains(&u.scheme()) && u.host_str().is_some());
+    // The key goes into a request header, so only the characters Jellyfin's keys are made of.
+    let key_ok = (1..=128).contains(&j.api_key.len()) && j.api_key.bytes().all(|b| b.is_ascii_alphanumeric());
+    if (j.enabled || !j.url.is_empty()) && !url_ok {
+        return Err("Enter the Jellyfin server address, like http://192.168.1.10:8096.".into());
+    }
+    if (j.enabled || !j.api_key.is_empty()) && !key_ok {
+        return Err("Paste an API key from Jellyfin’s Dashboard → API Keys.".into());
+    }
+    Ok(j)
+}
+
+/// What the tracker would show now, for the Test button. An empty key uses the saved one.
+#[tauri::command]
+async fn jellyfin_test(app: AppHandle, url: String, api_key: String, user: String) -> Result<String, String> {
+    let saved: Settings = read_json(&app, "settings.json").unwrap_or_default();
+    let api_key = if api_key.trim().is_empty() { saved.jellyfin.api_key } else { api_key };
+    let j = check_jellyfin(Jellyfin { enabled: true, url, api_key, user })?;
+    let sessions = jellyfin_sessions(&j).await?;
+    Ok(match jellyfin_activity(&sessions, &j, now_ms()) {
+        Some(a) => {
+            let lines: Vec<&str> = ["details", "state"].iter().filter_map(|k| a[*k].as_str()).collect();
+            let verb = if a["type"] == 2 { "Listening to" } else { "Watching" };
+            format!("Connected. Discord shows: {verb} {}", lines.join(" · "))
+        }
+        None if j.user.is_empty() => "Connected. Nothing is playing right now.".into(),
+        None => format!("Connected. {} isn’t playing anything right now.", j.user),
+    })
+}
+
+async fn jellyfin_sessions(j: &Jellyfin) -> Result<Value, String> {
+    let res = http()
+        .get(format!("{}/Sessions?activeWithinSeconds=120", j.url))
+        .header("Authorization", format!("MediaBrowser Token=\"{}\"", j.api_key))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| format!("Couldn’t reach the Jellyfin server: {e}"))?;
+    match res.status().as_u16() {
+        401 | 403 => Err("The Jellyfin server didn’t accept the API key.".into()),
+        200..=299 => res.json().await.map_err(|_| "That address didn’t answer like a Jellyfin server.".into()),
+        code => Err(format!("The Jellyfin server answered with error {code}.")),
+    }
+}
+
+/// Discord wants these texts 2–128 characters long; longer ones are shortened.
+fn clip(text: &str) -> Option<Value> {
+    let text = text.trim();
+    let n = text.chars().count();
+    (n >= 2).then(|| json!(if n > 128 { text.chars().take(127).chain(Some('…')).collect() } else { text.to_string() }))
+}
+
+/// Whether Discord's servers could load images from this address (they fetch status images themselves).
+fn public_server(url: &str) -> bool {
+    let Some(host) = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.trim_matches(['[', ']']).to_lowercase()))
+    else {
+        return false;
+    };
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            let [a, b, ..] = ip.octets();
+            !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || (a == 100 && (64..128).contains(&b)))
+        }
+        Ok(std::net::IpAddr::V6(ip)) => !(ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00 || (ip.segments()[0] & 0xffc0) == 0xfe80),
+        Err(_) => {
+            let private = [".local", ".lan", ".home", ".internal", ".home.arpa", ".ts.net"];
+            host.contains('.') && !private.iter().any(|s| host.ends_with(s))
+        }
+    }
+}
+
+/// The Discord status for what is playing on Jellyfin: the user's playing session first, else a paused one.
+/// `sessions` is the server's /Sessions answer.
+fn jellyfin_activity(sessions: &Value, j: &Jellyfin, now: u64) -> Option<Value> {
+    let ours: Vec<&Value> = sessions
+        .as_array()?
+        .iter()
+        .filter(|s| s["NowPlayingItem"].is_object())
+        .filter(|s| j.user.is_empty() || s["UserName"].as_str().is_some_and(|u| u.eq_ignore_ascii_case(&j.user)))
+        .collect();
+    let session = ours.iter().find(|s| s["PlayState"]["IsPaused"] != true).or(ours.first())?;
+    let item = &session["NowPlayingItem"];
+    let text = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let list = |v: &Value| v.as_array().into_iter().flatten().filter_map(text).collect::<Vec<_>>();
+    let name = text(&item["Name"])?;
+    let kind = item["Type"].as_str().unwrap_or_default();
+    let paused = session["PlayState"]["IsPaused"] == true;
+    let (details, state, large_text) = match kind {
+        "Episode" => {
+            let series = text(&item["SeriesName"]).unwrap_or_else(|| name.clone());
+            let number = match (item["ParentIndexNumber"].as_u64(), item["IndexNumber"].as_u64()) {
+                (Some(s), Some(e)) => format!("S{s}E{e} • "),
+                (None, Some(e)) => format!("Episode {e} • "),
+                _ => String::new(),
+            };
+            (series.clone(), Some(format!("{number}{name}")), series)
+        }
+        "Audio" => {
+            let artists = list(&item["Artists"]);
+            let by = if artists.is_empty() { text(&item["AlbumArtist"]) } else { Some(artists.join(", ")) };
+            (name.clone(), by, text(&item["Album"]).unwrap_or(name))
+        }
+        _ => {
+            let year = item["ProductionYear"].as_u64().map(|y| format!(" ({y})")).unwrap_or_default();
+            let genres: Vec<String> = list(&item["Genres"]).into_iter().take(3).collect();
+            (format!("{name}{year}"), (!genres.is_empty()).then(|| genres.join(", ")), name)
+        }
+    };
+    let ms = |v: &Value| v.as_u64().map(|ticks| ticks / 10_000); // Jellyfin counts in 100 ns ticks
+    let timestamps = match (paused, ms(&session["PlayState"]["PositionTicks"]).unwrap_or(0), ms(&item["RunTimeTicks"])) {
+        // Empty: no timer while paused (the fake exe would otherwise add its own start time).
+        (true, ..) => json!({}),
+        (false, at, Some(length)) if length > 0 => json!({ "start": now.saturating_sub(at), "end": now.saturating_sub(at) + length }),
+        (false, at, _) => json!({ "start": now.saturating_sub(at).max(1) }),
+    };
+    // The poster comes from the server itself (Jellyfin serves images without the key), so only for a public one.
+    let image_id = match kind {
+        "Episode" if item["SeriesPrimaryImageTag"].is_string() => text(&item["SeriesId"]),
+        "Audio" if item["AlbumPrimaryImageTag"].is_string() => text(&item["AlbumId"]),
+        _ => None,
+    }
+    .or_else(|| item["ImageTags"]["Primary"].is_string().then(|| text(&item["Id"])).flatten());
+    let poster = image_id
+        .filter(|id| id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && public_server(&j.url))
+        .map(|id| format!("{}/Items/{id}/Images/Primary?maxHeight=512", j.url))
+        .filter(|url| url.len() <= 300);
+    let client = text(&session["Client"]).map(|c| format!(" on {c}")).unwrap_or_default();
+    let mut assets = serde_json::Map::new();
+    assets.insert("large_image".into(), json!(poster.unwrap_or_else(|| "banner-icon".into())));
+    if let Some(t) = clip(&large_text) {
+        assets.insert("large_text".into(), t);
+    }
+    assets.insert("small_image".into(), json!(if paused { "pause" } else { "play" }));
+    assets.insert("small_text".into(), clip(&format!("{}{client}", if paused { "Paused" } else { "Playing" })).unwrap_or(json!("Playing")));
+    let mut activity = serde_json::Map::new();
+    activity.insert("type".into(), json!(if kind == "Audio" { 2 } else { 3 }));
+    activity.insert("details".into(), clip(&details)?);
+    if let Some(s) = state.as_deref().and_then(clip) {
+        activity.insert("state".into(), s);
+    }
+    activity.insert("timestamps".into(), timestamps);
+    activity.insert("assets".into(), Value::Object(assets));
+    let imdb = text(&item["ProviderIds"]["Imdb"]).filter(|id| id.starts_with("tt") && id[2..].bytes().all(|b| b.is_ascii_digit()));
+    if let Some(id) = imdb {
+        activity.insert("buttons".into(), json!([{ "label": "IMDb", "url": format!("https://www.imdb.com/title/{id}/") }]));
+    }
+    Some(Value::Object(activity))
+}
+
+/// Clients report their position every few seconds, which moves the computed start a little each time; keeping the
+/// previous start unless it moved a lot stops Discord's progress bar from jumping.
+fn keep_steady(activity: &mut Value, last: &mut Option<u64>) {
+    let Some(start) = activity["timestamps"]["start"].as_u64() else {
+        *last = None;
+        return;
+    };
+    match *last {
+        Some(prev) if prev.abs_diff(start) < 15_000 => {
+            if let Some(end) = activity["timestamps"]["end"].as_u64() {
+                activity["timestamps"]["end"] = json!(end - start + prev);
+            }
+            activity["timestamps"]["start"] = json!(prev);
+        }
+        _ => *last = Some(start),
+    }
+}
+
+fn tracker_paths(dir: &Path) -> (PathBuf, PathBuf) {
+    let exe = dir.join("games").join("jellyfin-tracker").join(TRACKER_EXE);
+    let mut file = exe.clone().into_os_string();
+    file.push(".presence");
+    (exe, file.into())
+}
+
+/// Starts the Jellyfin tracker unless it runs. Every 5 s it asks the server what is playing and writes the status
+/// file of a windowless fake exe (started when needed), which sends it to Discord. It stops when turned off.
+/// The thread holds paths, not the AppHandle.
+fn start_tracker(app: &AppHandle) {
+    let Ok(dir) = data_dir(app) else { return };
+    if TRACKER_ON.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let (exe, file) = tracker_paths(&dir);
+        let mut last_start = None;
+        loop {
+            let settings: Settings =
+                fs::read(dir.join("settings.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            let j = settings.jellyfin;
+            if !j.enabled {
+                break;
+            }
+            let sessions = tauri::async_runtime::block_on(jellyfin_sessions(&j));
+            match sessions.ok().and_then(|s| jellyfin_activity(&s, &j, now_ms())) {
+                Some(mut activity) => {
+                    keep_steady(&mut activity, &mut last_start);
+                    // Rewritten every round: the helper exits once the file stops being refreshed.
+                    let written = fs::create_dir_all(exe.parent().unwrap())
+                        .and_then(|_| fs::write(&file, format!("{JELLYFIN_APP_ID}\n{activity}\n")));
+                    if written.is_ok() && !any_process_running(&[TRACKER_EXE]) {
+                        if fs::read(&exe).ok().as_deref() != Some(DUMMY_EXE) {
+                            let _ = fs::write(&exe, DUMMY_EXE);
+                        }
+                        let _ = Command::new(&exe).args(["Jellyfin", "--hidden"]).current_dir(exe.parent().unwrap()).spawn();
+                    }
+                }
+                None => {
+                    // The helper sees the file go, clears the status and exits.
+                    let _ = fs::remove_file(&file);
+                    last_start = None;
+                }
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        let _ = fs::remove_file(&file);
+        TRACKER_ON.store(false, Ordering::SeqCst);
+    });
 }
 
 /// Saves the library and groups as one file in Downloads and returns its path.
@@ -1695,6 +1963,9 @@ fn main() {
         .manage(AppState::default())
         .setup(|app| {
             build_tray(app)?;
+            if read_json::<Settings>(app.handle(), "settings.json").is_some_and(|s| s.jellyfin.enabled) {
+                start_tracker(app.handle());
+            }
             if std::env::args().any(|a| a == "--tray") {
                 app.state::<AppState>().stay.store(true, Ordering::Relaxed);
                 if let Some(window) = app.get_webview_window("main") {
@@ -1746,6 +2017,7 @@ fn main() {
             stop_game,
             get_running,
             discord_running,
+            jellyfin_test,
             get_settings,
             set_settings,
             export_library,
@@ -1759,14 +2031,22 @@ fn main() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|app, event| {
-            // Closing the last window keeps the app in the tray while fake games run.
-            if let RunEvent::ExitRequested { code: None, api, .. } = event {
+        .run(|app, event| match event {
+            // Closing the last window keeps the app in the tray while fake games or the Jellyfin tracker run.
+            RunEvent::ExitRequested { code: None, api, .. } => {
                 let state = app.state::<AppState>();
-                if state.stay.load(Ordering::Relaxed) || !state.running.lock().unwrap().is_empty() {
+                let busy = !state.running.lock().unwrap().is_empty();
+                if state.stay.load(Ordering::Relaxed) || TRACKER_ON.load(Ordering::Relaxed) || busy {
                     api.prevent_exit();
                 }
             }
+            // The tracker's helper clears the status and exits once its file is gone.
+            RunEvent::Exit => {
+                if let Ok(dir) = data_dir(app) {
+                    let _ = fs::remove_file(tracker_paths(&dir).1);
+                }
+            }
+            _ => {}
         });
 }
 
@@ -1886,6 +2166,44 @@ mod tests {
         );
         let stream = Presence { activity_type: 3, details: "Watching".into(), ask_to_stream: true, ..Default::default() };
         assert_eq!(presence_activity(&stream, 1000), json!({ "details": "Watching" }));
+        let j = Jellyfin { enabled: true, url: "http://192.168.1.10:8096".into(), api_key: "k".into(), user: "Endo".into() };
+        let episode = json!({ "Name": "Ozymandias", "Type": "Episode", "SeriesName": "Breaking Bad", "SeriesId": "abc",
+            "SeriesPrimaryImageTag": "t", "ParentIndexNumber": 5, "IndexNumber": 14, "RunTimeTicks": 28_200_000_000u64,
+            "ProviderIds": { "Imdb": "tt2301451" } });
+        let sessions = json!([
+            { "UserName": "someone", "NowPlayingItem": { "Name": "Other", "Type": "Movie" }, "PlayState": {} },
+            { "UserName": "endo", "Client": "FluentFin", "NowPlayingItem": episode, "PlayState": { "PositionTicks": 6_000_000_000u64 } },
+        ]);
+        let a = jellyfin_activity(&sessions, &j, 1_000_000).unwrap();
+        assert_eq!(a, json!({
+            "type": 3, "details": "Breaking Bad", "state": "S5E14 • Ozymandias",
+            "timestamps": { "start": 400_000, "end": 3_220_000 },
+            "assets": { "large_image": "banner-icon", "large_text": "Breaking Bad", "small_image": "play", "small_text": "Playing on FluentFin" },
+            "buttons": [{ "label": "IMDb", "url": "https://www.imdb.com/title/tt2301451/" }],
+        }));
+        let public = Jellyfin { url: "https://jf.example.com".into(), ..j.clone() };
+        let paused = json!([{ "UserName": "Endo", "NowPlayingItem": episode, "PlayState": { "IsPaused": true } }]);
+        let a = jellyfin_activity(&paused, &public, 1_000_000).unwrap();
+        assert_eq!(a["assets"]["large_image"], "https://jf.example.com/Items/abc/Images/Primary?maxHeight=512");
+        assert_eq!((a["timestamps"].clone(), a["assets"]["small_image"].clone()), (json!({}), json!("pause")));
+        let song = json!([{ "NowPlayingItem": { "Name": "Song", "Type": "Audio", "Artists": ["A", "B"], "Album": "LP" }, "PlayState": {} }]);
+        let a = jellyfin_activity(&song, &Jellyfin { user: String::new(), ..j.clone() }, 5).unwrap();
+        assert_eq!((a["type"].clone(), a["state"].clone(), a["assets"]["large_text"].clone()), (json!(2), json!("A, B"), json!("LP")));
+        assert!(jellyfin_activity(&sessions, &Jellyfin { user: "nobody".into(), ..j.clone() }, 5).is_none());
+        assert!(!public_server("http://localhost:8096") && !public_server("http://[::1]:8096") && !public_server("http://media.lan"));
+        assert!(public_server("https://jf.example.com") && public_server("http://8.8.8.8"));
+        let mut last = None;
+        let mut first = json!({ "timestamps": { "start": 100_000, "end": 200_000 } });
+        keep_steady(&mut first, &mut last);
+        let mut next = json!({ "timestamps": { "start": 104_000, "end": 204_000 } });
+        keep_steady(&mut next, &mut last);
+        assert_eq!(next, first, "a small move keeps the old start");
+        let mut seek = json!({ "timestamps": { "start": 500_000, "end": 600_000 } });
+        keep_steady(&mut seek, &mut last);
+        assert_eq!(last, Some(500_000), "a seek moves it");
+        assert!(check_jellyfin(Jellyfin { api_key: "bad key\"".into(), ..j.clone() }).is_err());
+        assert!(check_jellyfin(Jellyfin { url: "ftp://x".into(), ..j.clone() }).is_err());
+        assert_eq!(check_jellyfin(Jellyfin { url: " http://x:8096/ ".into(), ..j.clone() }).unwrap().url, "http://x:8096");
         let tiles = MyGame { name: "Piano Tiles 2".into(), cover: Some("https://x.test/a.png".into()), ..Default::default() };
         let mut plain = json!({});
         name_and_art(&mut plain, &tiles);

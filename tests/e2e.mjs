@@ -4,6 +4,7 @@
 // and creates then deletes a desktop shortcut.
 import { spawn, execSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 
@@ -147,6 +148,50 @@ try {
   assert.ok(code.rpc && (await run(call('app_assets', { id: code.id }))).some((a) => a.name === 'vscode' && a.id), 'apps shelf and images');
   assert.ok(d.apps.length >= 25, 'most of the apps shelf loaded');
   assert.equal(typeof (await run(call('get_settings'))).showAll, 'boolean');
+
+  // Jellyfin tracker against a fake server: it turns what is playing into a status for a windowless helper.
+  // The real settings file is put back afterwards, including any saved Jellyfin key.
+  const dataDir = path.join(process.env.APPDATA, 'com.endo.discordgamespoofer');
+  const settingsFile = path.join(dataDir, 'settings.json');
+  const savedSettings = fs.existsSync(settingsFile) ? fs.readFileSync(settingsFile) : null;
+  let nowPlaying = [{ UserName: 'Endo', Client: 'Jellyfin Web', PlayState: { PositionTicks: 600_000_000 },
+    NowPlayingItem: { Name: 'Ozymandias', Type: 'Episode', SeriesName: 'Breaking Bad', ParentIndexNumber: 5, IndexNumber: 14, RunTimeTicks: 28_200_000_000 } }];
+  const jellyfin = http.createServer((req, res) => {
+    const ok = req.url.startsWith('/Sessions') && req.headers.authorization === 'MediaBrowser Token="e2ekey"';
+    res.writeHead(ok ? 200 : 401, { 'content-type': 'application/json' });
+    res.end(ok ? JSON.stringify(nowPlaying) : '');
+  });
+  await new Promise((resolve) => jellyfin.listen(0, '127.0.0.1', resolve));
+  const jfUrl = `http://127.0.0.1:${jellyfin.address().port}`;
+  const tryCall = (cmd, args) => `try { return await window.__TAURI__.core.invoke(${JSON.stringify(cmd)}, ${JSON.stringify(args)}); } catch (e) { return String(e); }`;
+  assert.match(await run(tryCall('jellyfin_test', { url: jfUrl, apiKey: 'wrong', user: '' })), /didn’t accept the API key/);
+  assert.match(await run(tryCall('jellyfin_test', { url: jfUrl, apiKey: 'bad key', user: '' })), /API key/);
+  assert.equal(await run(call('jellyfin_test', { url: jfUrl, apiKey: 'e2ekey', user: 'endo' })), 'Connected. Discord shows: Watching Breaking Bad · S5E14 • Ozymandias');
+  const settingsBefore = await run(call('get_settings'));
+  try {
+    await run(call('set_settings', { showAll: settingsBefore.showAll, startWithWindows: settingsBefore.startWithWindows, jellyfin: { enabled: true, url: jfUrl, apiKey: 'e2ekey', user: 'endo' } }));
+    assert.equal((await run(call('get_settings'))).jellyfin.hasKey, true);
+    assert.ok(!JSON.stringify(await run(call('get_settings'))).includes('e2ekey'), 'the key is never sent back to the window');
+    const trackerFile = path.join(dataDir, 'games', 'jellyfin-tracker', 'endo-jellyfin-tracker.exe.presence');
+    const helperRunning = () => execSync('tasklist /FI "IMAGENAME eq endo-jellyfin-tracker.exe" /NH').toString().includes('endo-jellyfin-tracker');
+    await sleep(3000);
+    const [appId, activity] = fs.readFileSync(trackerFile, 'utf8').split('\n');
+    const shown = JSON.parse(activity);
+    assert.equal(appId, '669359568391766018');
+    assert.deepEqual([shown.type, shown.details, shown.state, shown.assets.large_image], [3, 'Breaking Bad', 'S5E14 • Ozymandias', 'banner-icon']);
+    assert.equal(shown.timestamps.end - shown.timestamps.start, 2_820_000, 'progress bar spans the episode');
+    assert.ok(helperRunning(), 'windowless helper started');
+    nowPlaying = [];
+    await sleep(9000);
+    assert.ok(!fs.existsSync(trackerFile), 'status cleared when nothing plays');
+    assert.ok(!helperRunning(), 'helper exits with the status');
+  } finally {
+    if (savedSettings) fs.writeFileSync(settingsFile, savedSettings);
+    else fs.rmSync(settingsFile, { force: true });
+    jellyfin.close();
+  }
+  await sleep(6000); // the tracker sees it is off and stops, so the tray checks below aren't kept alive by it
+  console.log('Jellyfin tracker (fake server, helper, clears when stopped): ok');
   assert.deepEqual(await run(call('import_library', { games: [], groups: [] })), [0, 0]);
   const editing = await run(`return sessionPlan(presenceExample({ appId: ${JSON.stringify(code.id)}, name: 'x' }), {}).map((s) => s.presence)`);
   assert.ok(editing.every((p) => p.timer === '' && p.largeImage) && new Set(editing.map((p) => p.details)).size > 3, 'editor auto-play rotates files on one timer');
